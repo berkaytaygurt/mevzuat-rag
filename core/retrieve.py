@@ -140,6 +140,32 @@ def cekirdek_sorgu(soru: str) -> str:
     return cekirdek
 
 
+# Mevzuat adlarinda her yerde gecen kelimeler kurumu ayirt etmez.
+_GENEL_AD = {_tr_katla(w)[:6] for w in """
+kanun kanunu kanunları yönetmelik yönetmeliği tebliğ tebliği hakkında dair
+ilişkin uygulama usul esaslar esasları türkiye türk genel müdürlüğü personel
+işçi işveren sözleşme çalışma çalışan mahkeme dava kira ücret izin sınav atama
+görevde yükselme disiplin merkezi üniversitesi uygulaması işlemleri şirketi
+kurumu bakanlığı eğitim öğretim lisans""".split()}
+
+
+def _konu_kokleri(metin: str) -> set[str]:
+    return {w[:6] for w in re.findall(r"\w+", _tr_katla(metin)) if len(w) > 3}
+
+
+def _tur_agirligi(k: dict, soru_kok: set[str]) -> float:
+    """Kanun 1; digerleri, soru o mevzuatin konusunu ya da kurumunu anmiyorsa
+    config.GENEL_AGIRLIK / KURUM_AGIRLIK (gerekcesi ve olcumu config'te)."""
+    tur = k.get("mevzuat_tur", "")
+    if tur == "Kanun" or not tur:
+        return 1.0
+    if (_konu_kokleri(k.get("mevzuat_adi", "")) - _GENEL_AD) & soru_kok:
+        return 1.0
+    return (config.KURUM_AGIRLIK if tur in (
+        "Kurum ve Kurulus Yonetmeligi", "Cumhurbaskanligi Yonetmeligi")
+        else config.GENEL_AGIRLIK)
+
+
 class Retriever:
     def __init__(self, store: MevzuatStore, embedder, bm25_yol: Path | None = None,
                  rerank: bool | None = None):
@@ -152,6 +178,7 @@ class Retriever:
         self._reranker = None
         self._yazim = None
         self._genisletici = None
+        self._olay = ""              # meselelere ayrilan olayin tamami
         self._cocuk = None
         self._chunk_haritasi: dict[str, dict] | None = None
         self.son_genisletme: str | None = None
@@ -217,6 +244,12 @@ class Retriever:
 
     @property
     def bm25(self):
+        if (self._bm25 is None and config.HAFIF_ARAMA
+                and hasattr(self.store.tum_kayitlar(), "madde_bul")):
+            from .hafif import HafifBM25
+
+            self._bm25_kayitlar = self.store.tum_kayitlar()
+            self._bm25 = HafifBM25(self.store.yol / "hafif")
         if self._bm25 is None and self.bm25_yol.exists():
             with open(self.bm25_yol, "rb") as f:
                 d = pickle.load(f)
@@ -334,7 +367,10 @@ class Retriever:
         # agirligi (3.0) tasidigi icin de dogruca 1. siraya cikiyordu.
         if madde_no is None or kanun_no is None:
             return []
-        return [k for k in (self._bm25_kayitlar or self.store.tum_kayitlar())
+        kayitlar = self._bm25_kayitlar or self.store.tum_kayitlar()
+        if hasattr(kayitlar, "madde_bul"):
+            return kayitlar.madde_bul(kanun_no, madde_no, limit)
+        return [k for k in kayitlar
                 if k.get("madde_no") == madde_no
                 and k.get("mevzuat_no") == kanun_no][:limit]
 
@@ -381,6 +417,17 @@ class Retriever:
         # 2. Guven puani yine ORIJINAL sorudan olculur. HyDE metni kanun
         #    diliyle yazildigi icin kulliyata her zaman yakin cikar; alakasiz
         #    bir soruda bile yuksek benzerlik verir ve guven esigi calismaz.
+        # Cok olgulu olay: once meselelere ayrilir, her mesele kendi
+        # tahminiyle aranir. HyDE dalindan ONCE durmali; tersi durumda
+        # HyDE butun olaydan tek cumle uretip donuyordu.
+        if (config.MESELE_HYDE and config.MESELE_AYIR
+                and not self._atif_sorgusu(soru)):
+            ham = self._ham_benzerlik(soru, mulga_haric)
+            cok = self._mesele_araması(soru, limit, aday, mulga_haric)
+            if cok is not None:
+                self.son_vektor_puani = ham
+                return cok
+
         if config.HYDE and not self._atif_sorgusu(soru):
             from .hyde import varsayimsal_hukum
 
@@ -448,7 +495,13 @@ class Retriever:
         from .generate import ModelYuklenemedi
         from .mesele import SaglayiciTukendi, cok_olgulu_mu, meseleleri_ayir
 
-        if not cok_olgulu_mu(soru):
+        # Birden cok cumle de birden cok olgu demektir. Virgul ve "ve" sayan
+        # olcu, "8 yildir calismaktadir. Savunmasi alinmadan feshetmistir."
+        # gibi kisa cumleli dilekceyi tek mesele saniyordu; olculdu, ihbar
+        # suresi (4857 m.17) bu yuzden hic aranmiyordu.
+        cok_cumle = config.MESELE_HYDE and len(
+            [c for c in re.split(r"[.!?]+(?:\s+|$)", soru) if len(c) > 15]) >= 2
+        if not (cok_olgulu_mu(soru) or cok_cumle):
             return None
         # BURADA YEDEK VAR, BELGE ANALIZINDE YOK -- ayrim kasitli.
         # meseleleri_ayir() kota/kurulum hatasini artik yukseltiyor;
@@ -469,6 +522,10 @@ class Retriever:
         self.son_meseleler = meseleler
         log.debug("soru %d meseleye ayrildi: %s", len(meseleler), meseleler)
 
+        if config.MESELE_HYDE:
+            return self._mesele_sirayla(meseleler, limit, aday, mulga_haric,
+                                        olay=soru)
+
         # Her mesele ayri aranip RRF ile birlestiriliyor. Ilk siradaki
         # mesele biraz daha agir: genelde sorunun asil konusu.
         birlesik: dict[str, dict] = {}
@@ -483,6 +540,34 @@ class Retriever:
 
         sirali = sorted(birlesik.values(), key=lambda x: -x["skor"])
         return [{**g["kayit"], "skor": g["skor"]} for g in sirali[:limit]]
+
+    def _mesele_sirayla(self, meseleler: list[str], limit: int, aday,
+                        mulga_haric: bool, olay: str = "") -> list[dict]:
+        """Her mesele + tahmini ayri aranir, sonuclar sirayla dizilir.
+
+        RRF yerine SIRAYLA: olayin her meselesinin farkli bir dogru
+        maddesi var. RRF ortak maddeleri one alip tek meseleye ait dogru
+        maddeyi asagi itiyordu (olculdu: R@10 0,56 -> 0,67).
+        """
+        from .hyde import varsayimsal_hukum
+
+        listeler = []
+        self._olay = olay            # olayda gecen kurum adi kaybolmasin
+        try:
+            for m in meseleler:
+                sahte = varsayimsal_hukum(m, self.genisletici.uretici)
+                listeler.append(self._ara_bir_kez(
+                    sahte or m, max(limit, 10), aday, mulga_haric,
+                    dogrudan_soru=m if sahte else None))
+        finally:
+            self._olay = ""
+        sonuc, gorulen = [], set()
+        for i in range(max(map(len, listeler), default=0)):
+            for liste in listeler:
+                if i < len(liste) and liste[i].get("chunk_id") not in gorulen:
+                    gorulen.add(liste[i].get("chunk_id"))
+                    sonuc.append(liste[i])
+        return sonuc[:limit]
 
     @staticmethod
     def _en_iyi_puan(sonuc: list[dict]) -> float:
@@ -590,6 +675,12 @@ class Retriever:
             skorlar = bm25.get_scores(self._tokenize(soru))
             en_iyi = sorted(range(len(skorlar)), key=lambda i: skorlar[i], reverse=True)[:aday]
             ekle([self._bm25_kayitlar[i] for i in en_iyi], agirlik=1.0, kaynak="bm25")
+
+        if config.KURUM_GERI:
+            soru_kok = _konu_kokleri(" ".join(filter(None, [
+                dogrudan_soru or soru, self._olay])))
+            for g in siralar.values():
+                g["skor"] *= _tur_agirligi(g["kayit"], soru_kok)
 
         sirali = sorted(siralar.values(), key=lambda x: x["skor"], reverse=True)
         birlesik = [{**s["kayit"], "skor": s["skor"],

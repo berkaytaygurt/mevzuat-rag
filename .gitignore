@@ -45,3 +45,6 @@ o.txt
 s.txt
 r.txt
 aramali_test.txt
+
+# .env yedekleri: icinde anahtar olabilir
+.env.yedek*

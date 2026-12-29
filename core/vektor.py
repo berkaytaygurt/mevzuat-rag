@@ -60,6 +60,14 @@ class VektorDeposu:
             raise FileNotFoundError(
                 f"Vektor deposu bulunamadi ({vyol.name}). "
                 "Once 'python cli.py indeksle' calistirin.")
+        if config.HAFIF_ARAMA and (self.yol / "bm25.pkl").exists():
+            from . import hafif
+
+            h = hafif.hazirla(self.yol)
+            self._kayitlar = hafif.DiskKayitlar(h)
+            self._mulga_maskesi = self._kayitlar.mulga
+            self._vektorler = hafif.HafifVektor(h)
+            return
         # Tamamen bellege aliyoruz. mmap ile denendi: her sorguda diskten
         # okundugu icin arama 36 ms yerine ~270 ms suruyordu. 0.71 GB RAM,
         # kazanilan hizin yaninda ucuz.
@@ -93,9 +101,12 @@ class VektorDeposu:
             if mulga_haric:
                 skorlar[self._mulga_maskesi] = -np.inf
             if mevzuat_no:
-                uy = np.fromiter(
-                    (k.get("mevzuat_no") == mevzuat_no for k in self._kayitlar),
-                    dtype=bool, count=len(self._kayitlar))
+                if config.HAFIF_ARAMA and hasattr(self._kayitlar, "madde_bul"):
+                    uy = self._kayitlar.mevzuat_no == str(mevzuat_no).encode()
+                else:
+                    uy = np.fromiter(
+                        (k.get("mevzuat_no") == mevzuat_no for k in self._kayitlar),
+                        dtype=bool, count=len(self._kayitlar))
                 skorlar[~uy] = -np.inf
 
         n = min(limit, len(skorlar))

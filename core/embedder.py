@@ -44,7 +44,10 @@ class Embedder:
             self._model = SentenceTransformer(
                 self.model_adi,
                 device=self.device,
-                model_kwargs={"torch_dtype": torch.float16} if self.device == "cuda" else {},
+                model_kwargs=(
+                    {"torch_dtype": torch.float16} if self.device == "cuda"
+                    else {"torch_dtype": torch.bfloat16} if config.EMBED_CPU_16BIT
+                    else {}),
             )
             # Qwen3-Embedding varsayilan olarak 32K baglam acar; 4 GB VRAM'de
             # bu dolu batch'lerde bellek tasmasina yol acar. Maddelerin %99'u

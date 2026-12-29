@@ -86,10 +86,53 @@ Ayarlar için `.env.example` dosyasını `.env` olarak kopyalayın.
   .venv\Scripts\python -c "from huggingface_hub import hf_hub_download; hf_hub_download('bartowski/Qwen2.5-3B-Instruct-GGUF','Qwen2.5-3B-Instruct-Q4_K_M.gguf',local_dir='models')"
   ```
 
+- `PROVIDER=raf` — **tamamen yerel, 26B model.** Aynı bilgisayarda çalışan
+  [Raf](https://github.com/berkaytaygurt/raf-llm) programını kullanır (Gemma 4
+  26B, 4 GB ekran kartı ve 16 GB RAM yeterli). Önce Raf'ı açın, `hazır` yazınca
+  `.env` içinde `PROVIDER=raf` yapın. Ayrıntı ve ölçümler: [aşağıda](#raf-ile-tamamen-yerel-calisma).
+
 - `PROVIDER=gemini` — `GEMINI_API_KEY` gerekir. Daha iyi Türkçe sentez ve
   geniş bağlam, ancak **sorulan maddeler Google'a gönderilir**.
 
-Embedding her iki durumda da yerel GPU'da çalışır.
+Embedding `local` ve `gemini` ile yerel GPU'da, `raf` ile işlemcide çalışır
+(ekran kartı 26B modele ait).
+
+<a id="raf-ile-tamamen-yerel-calisma"></a>
+### Raf ile tamamen yerel çalışma
+
+Bu modda soru, belge ya da arama terimi bilgisayardan **çıkmaz**: model adresi
+bu bilgisayardan başka bir yeri gösterirse istek gönderilmez, canlı Yargıtay
+araması ve Hugging Face denetimi kapalı gelir.
+
+Model aramaya iki yerde yardım eder: soruyu kanun diline çevirir (HyDE) ve çok
+olgulu olayı ayrı meselelere bölüp her birini ayrı arar.
+
+**34 soruluk set** (yeniden sıralama açık, aynı yöntem)
+
+| Yardımcı model | 1. sırada | ilk 5'te | MRR |
+|---|---|---|---|
+| yok | 24/34 | 29/34 | 0,756 |
+| Qwen3-4B (yerel) | 22/34 | 27/34 | 0,682 |
+| **Raf 26B (yerel)** | **28/34** | **31/34** | **0,870** |
+| Gemini (bulut) | 32/34 | | 0,956 |
+
+**14 olay, 39 doğru madde** (yeniden sıralama kapalı)
+
+| | R@10 | R@20 | P@10 | nDCG@10 |
+|---|---|---|---|---|
+| olay olduğu gibi aranır | 0,31 | 0,38 | 0,09 | 0,24 |
+| **Raf: mesele + kanun dilinde tahmin** | **0,69** | **0,74** | **0,19** | **0,56** |
+
+Raf ile yeniden sıralayıcı birlikte belleğe sığmadığı için bu modda kapalı
+gelir. Doğru madde yine ilk 10'da (34 sorunun 34'ünde, R@10 1,00), ama sırası biraz geridedir
+(MRR 0,817, ilk sırada 24/34).
+
+**Bellek:** arama indeksi 4,0 GB yerine 0,31 GB kullanır (`core/hafif.py`),
+sonuçlar aynıdır. Raf ve arama birlikte açıkken 16 GB'lık bilgisayarda, açık programlara göre 2-4 GB
+boş kalır.
+
+**Süre:** tek konulu soru yaklaşık 2 dakika, çok konulu olay 2,5 dakika. Sürenin
+çoğu modelin maddeleri okumasıdır. Hızlı cevap gerekiyorsa Gemini daha uygundur.
 
 ## Kullanım
 
@@ -144,8 +187,9 @@ atlanır.
 - Sorgu genişletme (LLM ile terim zenginleştirme) isabeti artırıyor ama
   yavaş ve dış servise bağımlı olduğu için varsayılan kapalı (`SORGU_GENISLET=1`)
 - ASCII (Türkçe karaktersiz) sorgularda isabet kalıcı olarak daha zayıf
-- Yerel 3B model cevap kalitesi için yeterli değil; `PROVIDER=gemini` bunu
-  büyük ölçüde çözer ama sorulan maddeler Google'a gider
+- Yerel 3B model cevap kalitesi için yeterli değil. `PROVIDER=raf` bunu veri
+  dışarı çıkmadan çözer ama yavaştır; `PROVIDER=gemini` hızlıdır ama sorulan
+  maddeler Google'a gider
 - 9 kanun ayrıştırılamadı — 1920'ler Osmanlıca metinler, farklı madde biçimi
 - Tebliğ ve yönetmelikler henüz tam olarak yeniden ayrıştırılmadı
 

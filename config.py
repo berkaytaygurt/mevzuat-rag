@@ -29,11 +29,40 @@ USER_AGENT = (
 # --- embedding ---
 EMBED_MODEL = os.getenv("EMBED_MODEL", "Qwen/Qwen3-Embedding-0.6B")
 EMBED_DEVICE = os.getenv("EMBED_DEVICE", "cuda")
+if os.getenv("PROVIDER", "local").lower() == "raf":
+    # Ekran karti 26B modele ait (3,1 GB / 4 GB). Gomucu ve yeniden
+    # siralayici da karta yuklenince ikisi birden sigmiyor ve arama
+    # dakikalarca takiliyor. .env'deki EMBED_DEVICE=cuda diger saglayicilar
+    # icin yazildigindan burada ayri bir ayar kullaniliyor.
+    EMBED_DEVICE = os.getenv("RAF_EMBED_DEVICE", "cpu")
+
+# Arama indeksini az RAM ile ac (core/hafif.py). Olculdu, 275 bin madde:
+#     vektor + kayit + BM25    4,0 GB  ->  0,31 GB
+#     BM25 sorgusu             1,56 sn ->  0,001 sn   (puanlar ayni)
+#     vektor ilk 20            20 / 20 ->  19,84 / 20 ortak
+HAFIF_ARAMA = os.getenv("HAFIF_ARAMA", "1" if os.getenv(
+    "PROVIDER", "local").lower() == "raf" else "0") not in ("0", "false", "hayir")
+
+# Gomucu islemcideyken 16 bit yuklensin mi. Olculdu (12 sorgu, ayri surecler):
+#     32 bit   3,67 GB   0,52 sn/sorgu
+#     16 bit   2,26 GB   1,24 sn/sorgu   vektorler ayni (benzerlik 0,9997+)
+#      8 bit   3,71 GB   0,17 sn/sorgu   BOZUK (benzerlik 0,44) -- kullanma
+# Raf 3 GB RAM kullanirken bilgisayarda 0,4 GB bos kaliyordu.
+EMBED_CPU_16BIT = os.getenv("EMBED_CPU_16BIT", "1" if os.getenv(
+    "PROVIDER", "local").lower() == "raf" else "0") not in ("0", "false", "hayir")
 EMBED_BATCH = int(os.getenv("EMBED_BATCH", "8"))
 EMBED_MAX_SEQ = int(os.getenv("EMBED_MAX_SEQ", "512"))
 
 # --- yeniden siralama (cross-encoder) ---
 RERANK = os.getenv("RERANK", "1") not in ("0", "false", "hayir")
+if os.getenv("PROVIDER", "local").lower() == "raf":
+    # Siralayici islemcide 2 GB'tan fazla RAM ister ve Raf'la sigmaz. Onsuz
+    # olculdu (34 soru, Raf'in tahminleriyle):
+    #     siralayici acik     R@10 0,97   MRR 0,870
+    #     siralayici kapali   R@10 1,00   MRR 0,747
+    # Cevabi yazan model ilk maddelerin hepsini okudugu icin onemli olan
+    # sira degil, dogru maddenin listede olmasi. RAF_RERANK=1 ile acilir.
+    RERANK = os.getenv("RAF_RERANK", "0") not in ("0", "false", "hayir")
 RERANK_MODEL = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
 RERANK_BATCH = int(os.getenv("RERANK_BATCH", "6"))
 # Cross-encoder maddenin ilk max_seq token'ini goruyor. 256 token
@@ -79,6 +108,20 @@ GENISLET_ESIK = float(os.getenv("GENISLET_ESIK", "0.5"))
 
 # --- generation ---
 PROVIDER = os.getenv("PROVIDER", "local").lower()
+
+# PROVIDER=raf: ayni bilgisayarda calisan Raf programi (Gemma 4 26B,
+# https://github.com/berkaytaygurt/raf-llm). Hicbir sey disari gitmez;
+# adres bu bilgisayar disinda bir yer olursa Generator calismayi reddeder.
+RAF_URL = os.getenv("RAF_URL", "http://127.0.0.1:8801")
+# Raf'in baglami 4096 token ve saniyede ~35 token okuyor. 6000 karakter
+# yaklasik 2300 token, yani cevaptan once ~65 saniye okuma demek.
+RAF_BAGLAM_KARAKTER = int(os.getenv("RAF_BAGLAM_KARAKTER", "6000"))
+RAF_ZAMAN_ASIMI = float(os.getenv("RAF_ZAMAN_ASIMI", "300"))
+if PROVIDER == "raf":
+    # Gomucu ve siralayici her acilista huggingface.co'ya guncelleme
+    # soruyordu (soru metni gitmiyor ama "tamamen yerel" sozunu bozuyor).
+    # Modeller indirilmis olmali; ilk kurulumda HF_HUB_OFFLINE=0 verin.
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 # Olculdu: buyuk model ayni istegi 36.7 saniyede donduruyor ve sik sik 503
 # veriyor; flash-lite 0.9 saniyede ve dogru cevapliyor. Bu isin (verilen
@@ -229,6 +272,41 @@ GENISLET_YETER = float(os.getenv("GENISLET_YETER", "0.72"))
 # maddesini bulamayip "dayanak bulamadim" diyordu.
 MESELE_AYIR = os.getenv("MESELE_AYIR", "1") not in ("0", "false", "hayir")
 
+# Cok olgulu soruda her meseleyi HyDE tahminiyle birlikte aramak ve
+# sonuclari sirayla (her meseleden birer madde) dizmek.
+#
+# OLCULDU (14 olay, 39 dogru madde, yeniden siralama kapali, Raf 26B):
+#
+#                                     R@10   R@20   P@10   nDCG@10
+#     olay oldugu gibi                0,31   0,38   0,09     0,24
+#     yalniz meseleler (RRF)          0,41   0,56   0,11     0,33
+#     mesele + tahmin, sirayla        0,67   0,72   0,19     0,55
+#
+# HyDE acikken mesele ayirma HIC devreye girmiyordu: HyDE dali once
+# calisip donuyordu. Bu bayrak acikken once meselelere bakiliyor.
+# Bedeli olay basina ~45 saniye model suresi; yalnizca Raf'ta acik,
+# diger saglayicilarda davranis degismedi.
+MESELE_HYDE = os.getenv("MESELE_HYDE", "1" if PROVIDER == "raf" else "0"
+                        ) not in ("0", "false", "hayir")
+
+# Tek bir kuruma ozel yonetmelikler (sirket, universite, bakanlik
+# personeli) soru o kurumu anmiyorsa genel kanunlarin gerisine alinsin.
+#
+# NEDEN: "ihbar tazminatim kac hafta" sorusunda BOTAS Kapsam Disi Personel
+# Yonetmeligi m.42 ("16 hafta") cevaba girdi. Madde gercek, sayi kaynakta
+# var; atif ve sayi denetimi bunu yakalayamaz, ama siradan isci icin yanlis.
+#
+# OLCULDU (Raf tahminleri, siralayici kapali), RRF puani su sayiyla carpiliyor:
+#     genel / kurum   34 soru MRR   R@10    14 olay R@10
+#       1    / 1         0,747      1,00        0,67
+#       0,9  / 0,7       0,796      1,00        0,69     <- secilen
+#       0,6  / 0,3       0,796      1,00        0,69
+# Daha sert geri itmek kazandirmiyor, yonetmelik sorularini dusuruyor.
+KURUM_GERI = os.getenv("KURUM_GERI", "1" if PROVIDER == "raf" else "0"
+                       ) not in ("0", "false", "hayir")
+KURUM_AGIRLIK = float(os.getenv("KURUM_AGIRLIK", "0.7"))
+GENEL_AGIRLIK = float(os.getenv("GENEL_AGIRLIK", "0.9"))
+
 
 # --- olcum gunlugu ---
 # Hangi sorgunun yavas ya da zayif oldugunu ancak gercek kullanimda
@@ -324,7 +402,12 @@ HYDE_HAM_AGIRLIK = float(os.getenv("HYDE_HAM_AGIRLIK", "1.0"))
 # cekim olculdu: arama 0,6 sn + 5 belge 3,9 sn = 4,5 sn, 429 cikmadi.
 # Cevaba ~5 saniye ekliyor, bu yuzden YALNIZCA yerel sonuc zayifken
 # devreye giriyor. Kapatmak icin CANLI_KARAR=0.
-CANLI_KARAR = os.getenv("CANLI_KARAR", "1") not in ("0", "false", "hayir")
+#
+# PROVIDER=raf "hicbir sey disari cikmasin" demek; canli cekim ise sorudan
+# cikan terimleri Yargitay sitesine gonderiyor. O yuzden orada kapali gelir,
+# isteyen CANLI_KARAR=1 ile acar.
+CANLI_KARAR = os.getenv("CANLI_KARAR", "0" if PROVIDER == "raf" else "1"
+                        ) not in ("0", "false", "hayir")
 
 # Kararlarda CANLI katman ana katman mi, yedek mi.
 #

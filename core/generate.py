@@ -1,4 +1,4 @@
-"""Cevap uretimi. PROVIDER=local (GGUF) veya PROVIDER=gemini.
+"""Cevap uretimi. PROVIDER=local (GGUF), raf (yerel 26B) veya gemini.
 
 Prompt'un tek isi modeli getirilen maddelere baglamak. Hukukta uydurulmus bir
 madde numarasi, yanlis cevaptan daha zararlidir -- kullanici onu dogru sanip
@@ -161,6 +161,40 @@ def karar_baglami(kararlar: list[dict], max_karakter: int = 4000) -> str:
     return "\n\n".join(parcalar)
 
 
+# Kanun metnindeki para cezalari her yil yeniden degerleme oraniyla artar
+# (Kabahatler K. m.17/7) ama maddenin metni eski tutari tasir. Olculdu:
+# "komsum gurultu yapiyor" sorusunda cevap "elli Turk Lirasi idari para
+# cezasi" dedi -- metne sadik, sayi denetiminden gecti, bugun icin yanlis.
+TUTAR_UYARISI = ("Kanun metnindeki para cezası tutarları her yıl yeniden "
+                 "değerlenir; yukarıdaki tutar güncel olmayabilir.")
+_TUTAR_RE = re.compile(r"(?:\w+)\s+(?:Yeni\s+)?(?:Türk\s+Liras|liras?\b|liraya|liradan|TL\b)",
+                       re.IGNORECASE)
+
+
+def ceza_tutari_var(cevap: str) -> bool:
+    """Ayni cumlede hem para cezasi hem lira tutari geciyor mu."""
+    return any("para ceza" in c.lower() and _TUTAR_RE.search(c)
+               for c in re.split(r"(?<=[.;])\s+", cevap))
+
+
+def ilgisiz_kurumu_at(soru: str, maddeler: list[dict]) -> list[dict]:
+    """Tek bir kuruma ozel yonetmeligi, soru o kurumu anmiyorsa modele gosterme.
+
+    BOTAS ornegi (config.KURUM_GERI): madde ve sayi gercek ama yalnizca o
+    kurumun calisanlari icin gecerli. Once modele "katma" diye kural
+    yazildi; bu kez "BOTAS personeliyim" diyen kullaniciya da "dayanak
+    bulamadim" dedi. Karar modele birakilmiyor, burada veriliyor.
+
+    Ilk iki sira KORUNUR: geriye itilmesine ragmen oraya cikan yonetmelik
+    maddesi buyuk olasilikla sorunun kendisidir.
+    """
+    from .retrieve import _konu_kokleri, _tur_agirligi
+
+    kok = _konu_kokleri(soru)
+    return [m for i, m in enumerate(maddeler)
+            if i < 2 or _tur_agirligi(m, kok) != config.KURUM_AGIRLIK]
+
+
 def baglam_kur(maddeler: list[dict], max_karakter: int = 12000) -> str:
     parcalar, toplam = [], 0
     for m in maddeler:
@@ -300,15 +334,27 @@ class Generator:
         if not maddeler:
             return ("Verilen mevzuatta bu soruya dayanak bulamadım.\n\n"
                     "Bu bilgi genel niteliktedir, hukuki görüş yerine geçmez.")
-        baglam = baglam_kur(maddeler)
+        # Raf'in baglami dar ve okumasi yavas: en alakali maddeler sigar.
+        raf = self.provider == "raf"
+        if config.KURUM_GERI:
+            maddeler = ilgisiz_kurumu_at(soru, maddeler)
+        baglam = (baglam_kur(maddeler, config.RAF_BAGLAM_KARAKTER) if raf
+                  else baglam_kur(maddeler))
+        karar_siniri = 1500 if raf else 4000
         # Kararlar istege bagli: yoksa istem eskisi gibi yalnizca mevzuatla
         # kuruluyor, yani karar tarafi cevap kalitesini etkilemiyor.
         if kararlar and config.KARARLARI_CEVABA_KAT:
             istem = KULLANICI_KARARLI.format(
-                baglam=baglam, kararlar=karar_baglami(kararlar), soru=soru)
+                baglam=baglam, kararlar=karar_baglami(kararlar, karar_siniri),
+                soru=soru)
         else:
             istem = KULLANICI.format(baglam=baglam, soru=soru)
-        cevap = self._gemini(istem) if self.provider == "gemini" else self._local(istem)
+        if self.provider == "gemini":
+            cevap = self._gemini(istem)
+        elif self.provider == "raf":
+            cevap = self._raf(istem, max_token=700)
+        else:
+            cevap = self._local(istem)
 
         uyarilar = []
         atif_suphesi = atiflari_dogrula(cevap, maddeler)
@@ -321,7 +367,7 @@ class Generator:
         # her cevapta yanlis alarm veriyordu.
         denetim_baglami = baglam
         if kararlar and config.KARARLARI_CEVABA_KAT:
-            denetim_baglami += "\n" + karar_baglami(kararlar)
+            denetim_baglami += "\n" + karar_baglami(kararlar, karar_siniri)
         sayi_suphesi = sayilari_dogrula(cevap, denetim_baglami)
         if suphe := sayi_suphesi:
             log.warning("kaynakta bulunmayan sayi: %s", suphe)
@@ -341,6 +387,8 @@ class Generator:
         }
         if uyarilar:
             cevap += "\n\n[!] Doğrulanmalı — " + " | ".join(uyarilar)
+        if ceza_tutari_var(cevap):
+            cevap += "\n\n[!] " + TUTAR_UYARISI
         return cevap
 
     # ---------- saglayicilar ----------
@@ -360,7 +408,50 @@ class Generator:
         """
         if self.provider == "gemini":
             return self._gemini(istem, sistem=sistem, model=model)
+        if self.provider == "raf":
+            return self._raf(istem, sistem=sistem, max_token=max_token)
         return self._local(istem, sistem=sistem, max_token=max_token)
+
+    def _raf(self, istem: str, sistem: str | None = None,
+             max_token: int = 1024) -> str:
+        """Ayni bilgisayardaki Raf'a (yerel 26B) istem gonderir.
+
+        ADRES KILITLI. PROVIDER=raf diyen kullanici belgesinin
+        bilgisayardan cikmadigini varsayiyor; RAF_URL yanlislikla baska
+        bir makineyi gosterirse istek GONDERILMEDEN hata veriliyor.
+        """
+        import json
+        import urllib.error
+        import urllib.request
+        from urllib.parse import urlsplit
+
+        if urlsplit(config.RAF_URL).hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise ModelYuklenemedi(
+                f"RAF_URL bu bilgisayari gostermiyor: {config.RAF_URL}. "
+                "Belge disari cikmasin diye istek gonderilmedi.")
+        veri = json.dumps({
+            "messages": [{"role": "system", "content": sistem or SISTEM},
+                         {"role": "user", "content": istem}],
+            "max_tokens": max_token, "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }).encode()
+        istek = urllib.request.Request(
+            config.RAF_URL.rstrip("/") + "/v1/chat/completions", veri,
+            {"Content-Type": "application/json"})
+        # Vekil sunucu ayari yok sayilir: sistemde HTTP_PROXY tanimliysa
+        # yerel istek bile ondan gecip disari cikabilirdi.
+        acici = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with acici.open(istek, timeout=config.RAF_ZAMAN_ASIMI) as c:
+                return json.load(c)["choices"][0]["message"]["content"] or ""
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(
+                f"Raf cevap veremedi ({exc.code}): "
+                f"{exc.read()[:160].decode('utf-8', 'replace')}") from exc
+        except urllib.error.URLError as exc:
+            raise ModelYuklenemedi(
+                "Raf acik degil. raf-llm klasorundeki baslat.bat dosyasini "
+                "calistirip 'hazir' yazmasini bekleyin.") from exc
 
     def _gemini(self, istem: str, sistem: str | None = None,
                 model: str | None = None) -> str:
