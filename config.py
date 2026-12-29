@@ -63,6 +63,10 @@ if os.getenv("PROVIDER", "local").lower() == "raf":
     # Cevabi yazan model ilk maddelerin hepsini okudugu icin onemli olan
     # sira degil, dogru maddenin listede olmasi. RAF_RERANK=1 ile acilir.
     RERANK = os.getenv("RAF_RERANK", "0") not in ("0", "false", "hayir")
+# Siralayici modeli hic yuklenebilsin mi. Arama disinda uc yer daha onu
+# yukluyordu: madde ici vurgu, karar aramasi, arsiv. Raf modunda sitede
+# olculdu: vurgu yuzunden islemcide yuklenip tek soruyu dakikalarca bekletti.
+SIRALAYICI_VAR = RERANK or os.getenv("PROVIDER", "local").lower() != "raf"
 RERANK_MODEL = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
 RERANK_BATCH = int(os.getenv("RERANK_BATCH", "6"))
 # Cross-encoder maddenin ilk max_seq token'ini goruyor. 256 token
@@ -251,7 +255,8 @@ GUVEN_ESIGI = float(os.getenv("GUVEN_ESIGI", "0.50"))
 # acabilsin diye istek basina da verilebiliyor (Soru.vurgu).
 # Varsayilan ACIK: kullanici istedi. Bedeli yukarida yazili --
 # madde basina ~1-3 saniye, 10 maddede sorguya 10-30 saniye ekliyor.
-VURGU = os.getenv("VURGU", "1") not in ("0", "false", "hayir")
+VURGU = SIRALAYICI_VAR and os.getenv(
+    "VURGU", "1") not in ("0", "false", "hayir")
 
 # Sorgu genisletme yalnizca ZAYIF sorgularda calissin. Ham sorgunun vektor
 # benzerligi bu degerin USTUNDEYSE genisletme atlanir.

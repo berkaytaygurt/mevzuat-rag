@@ -142,3 +142,20 @@ def test_para_cezasi_tutarinda_guncellik_uyarisi():
     assert ceza_tutari_var("Bin liradan on bin liraya kadar idari para cezası uygulanır.")
     assert not ceza_tutari_var("Faile adlî para cezası verilir. Ücret 100 TL olarak ödenir.")
     assert not ceza_tutari_var("Kira bedeli Türk Lirası olarak belirlenir.")
+
+
+def test_raf_modunda_siralayici_hicbir_yoldan_yuklenmez():
+    """Ayri surecte: ayarlar config okunurken PROVIDER'a gore belirleniyor."""
+    import os
+    import subprocess
+    import sys
+
+    kod = ("import config, server; assert not config.RERANK and not config.VURGU;"
+           "server._kaynaklar['retriever'] = type('R', (), {"
+           "'reranker': property(lambda s: 1/0)})();"
+           "assert server._siralayici() is None;"
+           "assert server.vurgu_parcalari('a', 'b', server._kaynaklar) == "
+           "[{'metin': 'a', 'vurgu': False}]")
+    c = subprocess.run([sys.executable, "-c", kod], cwd=config.ROOT, text=True,
+                       capture_output=True, env={**os.environ, "PROVIDER": "raf"})
+    assert c.returncode == 0, c.stderr[-600:]

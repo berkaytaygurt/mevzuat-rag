@@ -60,6 +60,11 @@ app = FastAPI(title="Aibars", dependencies=[Depends(kimlik)])
 _kaynaklar: dict = {}
 
 
+def _siralayici():
+    """Karar ve arsiv aramasinin yeniden siralayicisi; Raf modunda yok."""
+    return _kaynaklar["retriever"].reranker if config.SIRALAYICI_VAR else None
+
+
 def kaynaklar():
     """Model ve indeksi ilk istekte yukler, sonra bellekte tutar."""
     if not _kaynaklar:
@@ -114,7 +119,7 @@ def kaynaklar():
         _kaynaklar["karar"] = None
         try:
             from core.karar_ara import KararArayici
-            ka = KararArayici(emb, reranker=_kaynaklar["retriever"].reranker)
+            ka = KararArayici(emb, reranker=_siralayici())
             if ka.hazir_mi():
                 _kaynaklar["karar"] = ka
                 log.info("karar indeksi bulundu: %d parca", ka.store.sayi())
@@ -127,7 +132,7 @@ def kaynaklar():
                 from core.canli_karar import CanliKararArayici
                 _kaynaklar["canli_karar"] = CanliKararArayici(
                     _kaynaklar["generator"],
-                    reranker=_kaynaklar["retriever"].reranker)
+                    reranker=_siralayici())
                 log.info("canli karar cekimi acik")
             except Exception as exc:
                 log.warning("canli karar kurulamadi: %s", exc)
@@ -1233,6 +1238,8 @@ def vurgu_parcalari(metin: str, soru: str, kaynak: dict) -> list[dict]:
     try:
         from core.vurgu import parcalari_hazirla
 
+        if not config.SIRALAYICI_VAR:
+            return [{"metin": metin, "vurgu": False}]
         return parcalari_hazirla(metin, soru, kaynak["retriever"].reranker)
     except Exception as exc:
         log.debug("vurgu hesaplanamadi: %s", exc)
